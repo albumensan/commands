@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+#
+# cleanup-merged-branches — マージ済みのリモートブランチを掃除する
+#
+# カレントのリポジトリ（または -C <path> で指定したリポジトリ）の origin から、
+# 既定ブランチへマージ済みのリモートブランチを削除する。
+#
+# 既定は dry-run（何も削除せず、対象だけ表示する）。--apply で実際に削除する。
+# リモートブランチの削除は取り消せないので、この既定は変えないこと。
+#
+# マージ判定は到達可能性（ancestry）で行う = `git branch -r --merged <既定ブランチ>`。
+#   → squash / rebase でマージされたブランチは永久に「未マージ」に見える。
+#     このスクリプトは推測せず、そういうブランチを残す（--stale で候補だけ挙げる）。
+#
+# 既定ブランチは origin/HEAD → `git remote show origin` の順で解決する。
+# main / master が混在するため、ハードコードしない。
+#
+# 保護するもの:
+#   - 既定ブランチそのもの、main / master / develop、release-* / hotfix-*
+#   - ローカルの worktree がチェックアウトしているブランチ
+#     （作業中の worktree の足元を消さない）
+#   - --protect <glob> で追加指定したもの
+#
+# 使い方:
+#   cleanup-merged-branches                    # dry-run（対象の表示のみ）
+#   cleanup-merged-branches --apply            # 実際にリモートから削除
+#   cleanup-merged-branches --apply --local    # ローカル追跡ブランチも削除
+#   cleanup-merged-branches -C ../search        # 別リポジトリを対象に
+#   cleanup-merged-branches --base master       # 判定基準を明示
+#   cleanup-merged-branches --protect 'wip/*'   # 追加の保護パターン
+#   cleanup-merged-branches --stale             # 未マージで放置されたものも列挙
+#
+set -uo pipefail
+
+REPO="."
+REMOTE="origin"
+BASE=""
+APPLY=0
+DEL_LOCAL=0
+SHOW_STALE=0
+STALE_DAYS=90
+PROTECT=("main" "master" "develop" "release-*" "hotfix-*" "HEAD")
+
+usage() {
+  sed -n '3,33p' "$0" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --apply)   APPLY=1 ;;
+    --local)   DEL_LOCAL=1 ;;
+    --stale)   SHOW_STALE=1 ;;
+    --remote)  shift; REMOTE="${1:-}" ;;
+    --base)    shift; BASE="${1:-}" ;;
+    --protect) shift; PROTECT+=("${1:-}") ;;
+    --days)    shift; STALE_DAYS="${1:-90}" ;;
+    -C)        shift; REPO="${1:-}" ;;
+    -h|--help) usage 0 ;;
+    *) echo "不明な引数: $1" >&2; usage 1 ;;
+  esac
+  shift
+done
+
+git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || {
+  echo "エラー: $REPO は git リポジトリではありません" >&2
+  exit 1
+}
+git -C "$REPO" remote get-url "$REMOTE" >/dev/null 2>&1 || {
+  echo "エラー: リモート '$REMOTE' がありません" >&2
+  exit 1
+}
+
+# 既定ブランチの解決（origin/HEAD → remote show）。決まらなければ止める。
+resolve_base() {
+  local ref
+  ref="$(git -C "$REPO" symbolic-ref --quiet "refs/remotes/$REMOTE/HEAD" 2>/dev/null)"
+  if [ -n "$ref" ]; then
+    echo "${ref#refs/remotes/"$REMOTE"/}"
+    return 0
+  fi
+  ref="$(git -C "$REPO" remote show "$REMOTE" 2>/dev/null | sed -n 's/.*HEAD branch: //p' | head -1)"
+  [ -n "$ref" ] && [ "$ref" != "(unknown)" ] && { echo "$ref"; return 0; }
+  return 1
+}
+
+echo "==> $(git -C "$REPO" rev-parse --show-toplevel) / $REMOTE"
+echo "    fetch --prune 中..."
+git -C "$REPO" fetch --prune "$REMOTE" || {
+  echo "エラー: fetch に失敗しました（ネットワーク／認証を確認）" >&2
+  exit 1
+}
+
+if [ -z "$BASE" ]; then
+  BASE="$(resolve_base)" || {
+    echo "エラー: 既定ブランチを解決できません。--base <branch> で指定してください" >&2
+    exit 1
+  }
+fi
+git -C "$REPO" rev-parse --verify --quiet "refs/remotes/$REMOTE/$BASE" >/dev/null || {
+  echo "エラー: $REMOTE/$BASE が見つかりません" >&2
+  exit 1
+}
+
+# worktree がチェックアウト中のブランチ名を集める（1 行 1 ブランチ）。
+worktree_branches="$(
+  git -C "$REPO" worktree list --porcelain 2>/dev/null |
+    sed -n 's|^branch refs/heads/||p'
+)"
+
+is_protected() {
+  local b="$1" p
+  for p in "${PROTECT[@]}"; do
+    # shellcheck disable=SC2254  # p は意図的に glob として展開する
+    case "$b" in $p) return 0 ;; esac
+  done
+  return 1
+}
+
+in_worktree() {
+  local b="$1" w
+  while IFS= read -r w; do
+    [ -n "$w" ] || continue
+    [ "$w" = "$b" ] && return 0
+  done <<EOF
+$worktree_branches
+EOF
+  return 1
+}
+
+targets=()
+kept=0
+
+while IFS= read -r ref; do
+  [ -n "$ref" ] || continue
+  branch="${ref#"$REMOTE"/}"
+  [ "$branch" = "$ref" ] && continue            # 他リモートの参照は無視
+  [ "$branch" = "HEAD" ] && continue    # origin/HEAD はシンボリック参照でブランチではない
+  [ "$branch" = "$BASE" ] && continue
+  if is_protected "$branch"; then
+    echo "  [protect] $branch"
+    kept=$((kept + 1))
+    continue
+  fi
+  if in_worktree "$branch"; then
+    echo "  [worktree] ${branch}（ローカル worktree が使用中のため残す）"
+    kept=$((kept + 1))
+    continue
+  fi
+  targets+=("$branch")
+  echo "  [delete]  $branch"
+done < <(
+  git -C "$REPO" for-each-ref --format='%(refname:strip=2)' \
+    --merged "refs/remotes/$REMOTE/$BASE" "refs/remotes/$REMOTE/"
+)
+
+# 未マージのまま放置されたブランチ（squash マージ済みの可能性がある）を参考表示。
+if [ "$SHOW_STALE" -eq 1 ]; then
+  echo
+  echo "--- 未マージだが ${STALE_DAYS} 日以上更新のないブランチ（手動判断。削除しない）---"
+  cutoff="$(date +%s)"
+  while IFS="|" read -r ref ts; do
+    [ -n "$ref" ] || continue
+    branch="${ref#"$REMOTE"/}"
+    [ "$branch" = "$ref" ] && continue
+    [ "$branch" = "$BASE" ] && continue
+    is_protected "$branch" && continue
+    age=$(( (cutoff - ts) / 86400 ))
+    [ "$age" -ge "$STALE_DAYS" ] && printf '  [stale]   %s（最終更新 %s 日前）\n' "$branch" "$age"
+  done < <(
+    git -C "$REPO" for-each-ref --format='%(refname:strip=2)|%(committerdate:unix)' \
+      --no-merged "refs/remotes/$REMOTE/$BASE" "refs/remotes/$REMOTE/"
+  )
+fi
+
+echo
+if [ "${#targets[@]}" -eq 0 ]; then
+  echo "削除対象はありません（保護・使用中: ${kept} 件）"
+  exit 0
+fi
+
+echo "削除対象 ${#targets[@]} 件 / 保護・使用中 ${kept} 件（基準: ${REMOTE}/${BASE}）"
+
+if [ "$APPLY" -ne 1 ]; then
+  echo "モード: dry-run — 実際に削除するには --apply を付けてください。"
+  exit 0
+fi
+
+# 1 回の push でまとめて削除する（ブランチごとに push すると遅く、途中で失敗しやすい）。
+echo "モード: APPLY — $REMOTE から削除します"
+if ! git -C "$REPO" push "$REMOTE" --delete -- "${targets[@]}"; then
+  echo "エラー: 削除に失敗しました（保護ブランチ設定・権限を確認）" >&2
+  exit 1
+fi
+echo "リモートから ${#targets[@]} 件を削除しました"
+
+if [ "$DEL_LOCAL" -eq 1 ]; then
+  echo "--- 対応するローカルブランチを削除 ---"
+  for b in "${targets[@]}"; do
+    git -C "$REPO" rev-parse --verify --quiet "refs/heads/$b" >/dev/null || continue
+    if git -C "$REPO" branch -d "$b" >/dev/null 2>&1; then
+      echo "  [local]   $b"
+    else
+      echo "  [keep]    ${b}（未マージのコミットがあるため残す。消すなら branch -D）"
+    fi
+  done
+fi
