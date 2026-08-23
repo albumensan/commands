@@ -30,7 +30,7 @@ DRY=0
 FORCE=0
 ORIG_ARGS="$*"   # 権限不足時の再実行案内で、渡された引数をそのまま見せるため
 
-usage() { sed -n '3,23p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '3,22p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in

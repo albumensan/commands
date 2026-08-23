@@ -42,7 +42,7 @@ STALE_DAYS=90
 PROTECT=("main" "master" "develop" "release-*" "hotfix-*" "HEAD")
 
 usage() {
-  sed -n '3,33p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,32p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
