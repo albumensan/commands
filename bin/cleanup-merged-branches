@@ -8,6 +8,11 @@
 # 既定は dry-run（何も削除せず、対象だけ表示する）。--apply で実際に削除する。
 # リモートブランチの削除は取り消せないので、この既定は変えないこと。
 #
+# dry-run は一切の書き換えをしない。fetch にも --prune を付けない：--prune が消すのは
+# ローカルの remote-tracking ref（refs/remotes/origin/*）だけだが、リモート側で既に
+# 消えているブランチが git branch -r から一斉に消えるため、「dry-run なのにリモートの
+# ブランチが削除された」ように見えてしまう。--prune は --apply のときだけ実行する。
+#
 # マージ判定は到達可能性（ancestry）で行う = `git branch -r --merged <既定ブランチ>`。
 #   → squash / rebase でマージされたブランチは永久に「未マージ」に見える。
 #     このスクリプトは推測せず、そういうブランチを残す（--stale で候補だけ挙げる）。
@@ -22,7 +27,8 @@
 #   - --protect <glob> で追加指定したもの
 #
 # 使い方:
-#   cleanup-merged-branches                    # dry-run（対象の表示のみ）
+#   cleanup-merged-branches                    # dry-run（対象の表示のみ。既定）
+#   cleanup-merged-branches --dry-run          # 同上（明示指定。-n も可）
 #   cleanup-merged-branches --apply            # 実際にリモートから削除
 #   cleanup-merged-branches --apply --local    # ローカル追跡ブランチも削除
 #   cleanup-merged-branches -C ../search        # 別リポジトリを対象に
@@ -42,13 +48,14 @@ STALE_DAYS=90
 PROTECT=("main" "master" "develop" "release-*" "hotfix-*" "HEAD")
 
 usage() {
-  sed -n '3,32p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,37p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --apply)   APPLY=1 ;;
+    --dry-run|-n) APPLY=0 ;;   # 既定と同じ。--apply の後に置けば打ち消せる（後勝ち）
     --local)   DEL_LOCAL=1 ;;
     --stale)   SHOW_STALE=1 ;;
     --remote)  shift; REMOTE="${1:-}" ;;
@@ -85,11 +92,23 @@ resolve_base() {
 }
 
 echo "==> $(git -C "$REPO" rev-parse --show-toplevel) / $REMOTE"
-echo "    fetch --prune 中..."
-git -C "$REPO" fetch --prune "$REMOTE" || {
-  echo "エラー: fetch に失敗しました（ネットワーク／認証を確認）" >&2
-  exit 1
-}
+
+# dry-run では --prune を付けない（ヘッダーコメントの理由を参照）。
+if [ "$APPLY" -eq 1 ]; then
+  echo "    モード: APPLY — 対象を ${REMOTE} から削除します"
+  echo "    fetch --prune 中..."
+  git -C "$REPO" fetch --prune "$REMOTE" || {
+    echo "エラー: fetch に失敗しました（ネットワーク／認証を確認）" >&2
+    exit 1
+  }
+else
+  echo "    モード: dry-run — 何も削除しません（削除するには --apply）"
+  echo "    fetch 中..."
+  git -C "$REPO" fetch "$REMOTE" || {
+    echo "エラー: fetch に失敗しました（ネットワーク／認証を確認）" >&2
+    exit 1
+  }
+fi
 
 if [ -z "$BASE" ]; then
   BASE="$(resolve_base)" || {
@@ -128,6 +147,14 @@ EOF
   return 1
 }
 
+# 実際に消すときだけ [delete] と書く。dry-run で [delete] と出すと、
+# 済んだ操作のログに見えてしまう。
+if [ "$APPLY" -eq 1 ]; then
+  MARK="[delete]  "
+else
+  MARK="[候補]    "
+fi
+
 targets=()
 kept=0
 
@@ -148,7 +175,7 @@ while IFS= read -r ref; do
     continue
   fi
   targets+=("$branch")
-  echo "  [delete]  $branch"
+  echo "  ${MARK}${branch}"
 done < <(
   git -C "$REPO" for-each-ref --format='%(refname:strip=2)' \
     --merged "refs/remotes/$REMOTE/$BASE" "refs/remotes/$REMOTE/"
@@ -179,12 +206,13 @@ if [ "${#targets[@]}" -eq 0 ]; then
   exit 0
 fi
 
-echo "削除対象 ${#targets[@]} 件 / 保護・使用中 ${kept} 件（基準: ${REMOTE}/${BASE}）"
-
 if [ "$APPLY" -ne 1 ]; then
-  echo "モード: dry-run — 実際に削除するには --apply を付けてください。"
+  echo "削除候補 ${#targets[@]} 件 / 保護・使用中 ${kept} 件（基準: ${REMOTE}/${BASE}）"
+  echo "モード: dry-run — 何も削除していません。実際に削除するには --apply を付けてください。"
   exit 0
 fi
+
+echo "削除対象 ${#targets[@]} 件 / 保護・使用中 ${kept} 件（基準: ${REMOTE}/${BASE}）"
 
 # 1 回の push でまとめて削除する（ブランチごとに push すると遅く、途中で失敗しやすい）。
 echo "モード: APPLY — $REMOTE から削除します"

@@ -38,12 +38,17 @@ sudo を使いたくない場合は、PATH の通った自分のディレクト�
 
 ```bash
 cleanup-merged-branches                    # 削除候補の表示のみ
+cleanup-merged-branches --dry-run          # 同上（明示指定。-n も可）
 cleanup-merged-branches --apply            # リモートから削除
 cleanup-merged-branches --apply --local    # ローカル追跡ブランチも削除
 cleanup-merged-branches -C ../other-repo   # 別リポジトリを対象に
 cleanup-merged-branches --stale --days 90  # 未マージで放置されたものを列挙
 ```
 
+- **dry-run は一切の書き換えをしない。** fetch にも `--prune` を付けない。`--prune` が消すのは
+  ローカルの remote-tracking ref（`refs/remotes/origin/*`）だけだが、リモート側で既に消えている
+  ブランチが `git branch -r` から一斉に消えるため、リモートを削除したように見えてしまう。
+  `--prune` は `--apply` のときだけ実行する。
 - 既定ブランチは `origin/HEAD` → `git remote show origin` の順で解決する（`main` / `master`
   混在に対応）。`--base <branch>` で明示もできる。
 - 保護するのは、既定ブランチ・`main` / `master` / `develop` ・`release-*` / `hotfix-*`、
